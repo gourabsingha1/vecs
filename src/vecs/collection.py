@@ -163,6 +163,7 @@ class Collection:
         dimension: int,
         client: Client,
         adapter: Optional[Adapter] = None,
+        schema: str = "vecs",
     ):
         """
         Initializes a new instance of the `Collection` class.
@@ -174,11 +175,14 @@ class Collection:
             name (str): The name of the collection.
             dimension (int): The dimension of the vectors in the collection.
             client (Client): The client to use for interacting with the database.
+            schema (str): The database schema. Defaults to "vecs".
         """
         self.client = client
         self.name = name
         self.dimension = dimension
-        self.table = build_table(name, client.meta, dimension)
+        self.schema = schema
+        self.meta = MetaData(schema=self.schema)
+        self.table = build_table(name, self.meta, dimension)
         self._index: Optional[str] = None
         self.adapter = adapter or Adapter(steps=[NoOp(dimension=dimension)])
 
@@ -220,6 +224,15 @@ class Collection:
                 stmt = select(func.count()).select_from(self.table)
                 return sess.execute(stmt).scalar() or 0
 
+    @property
+    def schema_quoted(self) -> str:
+        return self.client.engine.dialect.identifier_preparer.quote_schema(self.schema)
+
+    def _ensure_schema_exists(self) -> None:
+        with self.client.Session() as sess:
+            with sess.begin():
+                sess.execute(text(f"create schema if not exists {self.schema_quoted};"))
+
     def _create_if_not_exists(self):
         """
         PRIVATE
@@ -230,22 +243,24 @@ class Collection:
             Collection: The found or created collection.
         """
         query = text(
-            f"""
+            """
         select
-            relname as table_name,
-            atttypmod as embedding_dim
+            pc.relname as table_name,
+            pa.atttypmod as embedding_dim
         from
             pg_class pc
+            join pg_namespace pn
+                on pc.relnamespace = pn.oid
             join pg_attribute pa
                 on pc.oid = pa.attrelid
         where
-            pc.relnamespace = 'vecs'::regnamespace
+            pn.nspname = :schema
             and pc.relkind = 'r'
             and pa.attname = 'vec'
             and not pc.relname ^@ '_'
             and pc.relname = :name
         """
-        ).bindparams(name=self.name)
+        ).bindparams(name=self.name, schema=self.schema)
         with self.client.Session() as sess:
             query_result = sess.execute(query).fetchone()
 
@@ -263,6 +278,7 @@ class Collection:
             )
 
         if not collection_dimension:
+            self._ensure_schema_exists()
             self.table.create(self.client.engine)
 
         return self
@@ -279,12 +295,13 @@ class Collection:
         """
 
         collection_exists = self.__class__._does_collection_exist(
-            self.client, self.name
+            self.client, self.name, schema=self.schema
         )
         if collection_exists:
             raise CollectionAlreadyExists(
                 "Collection with requested name already exists"
             )
+        self._ensure_schema_exists()
         self.table.create(self.client.engine)
 
         unique_string = str(uuid.uuid4()).replace("-", "_")[0:7]
@@ -293,7 +310,7 @@ class Collection:
                 text(
                     f"""
                     create index ix_meta_{unique_string}
-                      on vecs."{self.table.name}"
+                      on {self.schema_quoted}."{self.table.name}"
                       using gin ( metadata jsonb_path_ops )
                     """
                 )
@@ -570,7 +587,9 @@ class Collection:
                 return sess.execute(stmt).fetchall() or []
 
     @classmethod
-    def _list_collections(cls, client: "Client") -> List["Collection"]:
+    def _list_collections(
+        cls, client: "Client", schema: str = "vecs"
+    ) -> List["Collection"]:
         """
         PRIVATE
 
@@ -578,6 +597,7 @@ class Collection:
 
         Args:
             client (Client): The database client.
+            schema (str): The database schema. Defaults to "vecs".
 
         Returns:
             List[Collection]: A list of all existing collections.
@@ -586,28 +606,32 @@ class Collection:
         query = text(
             """
         select
-            relname as table_name,
-            atttypmod as embedding_dim
+            pc.relname as table_name,
+            pa.atttypmod as embedding_dim
         from
             pg_class pc
+            join pg_namespace pn
+                on pc.relnamespace = pn.oid
             join pg_attribute pa
                 on pc.oid = pa.attrelid
         where
-            pc.relnamespace = 'vecs'::regnamespace
+            pn.nspname = :schema
             and pc.relkind = 'r'
             and pa.attname = 'vec'
             and not pc.relname ^@ '_'
         """
-        )
+        ).bindparams(schema=schema)
         xc = []
         with client.Session() as sess:
             for name, dimension in sess.execute(query):
-                existing_collection = cls(name, dimension, client)
+                existing_collection = cls(name, dimension, client, schema=schema)
                 xc.append(existing_collection)
         return xc
 
     @classmethod
-    def _does_collection_exist(cls, client: "Client", name: str) -> bool:
+    def _does_collection_exist(
+        cls, client: "Client", name: str, schema: str = "vecs"
+    ) -> bool:
         """
         PRIVATE
 
@@ -616,13 +640,14 @@ class Collection:
         Args:
             client (Client): The database client.
             name (str): The name of the collection
+            schema (str): The database schema. Defaults to "vecs".
 
         Returns:
             Exists: Whether the collection exists or not
         """
 
         try:
-            client.get_collection(name)
+            client.get_collection(name, schema=schema)
             return True
         except CollectionNotFound:
             return False
@@ -649,19 +674,23 @@ class Collection:
                 pi.relname as index_name
             from
                 pg_class pi                -- index info
+                join pg_namespace pn
+                  on pi.relnamespace = pn.oid
                 join pg_index i            -- extend index info
                   on pi.oid = i.indexrelid
                 join pg_class pt           -- owning table info
                   on pt.oid = i.indrelid
             where
-                pi.relnamespace = 'vecs'::regnamespace
+                pn.nspname = :schema
                 and pi.relname ilike 'ix_vector%'
                 and pi.relkind = 'i'
                 and pt.relname = :table_name
             """
             )
             with self.client.Session() as sess:
-                ix_name = sess.execute(query, {"table_name": self.name}).scalar()
+                ix_name = sess.execute(
+                    query, {"table_name": self.name, "schema": self.schema}
+                ).scalar()
             self._index = ix_name
         return self._index
 
@@ -773,7 +802,9 @@ class Collection:
             with sess.begin():
                 if self.index is not None:
                     if replace:
-                        sess.execute(text(f'drop index vecs."{self.index}";'))
+                        sess.execute(
+                            text(f'drop index {self.schema_quoted}."{self.index}";')
+                        )
                         self._index = None
                     else:
                         raise ArgError("replace is set to False but an index exists")
@@ -800,7 +831,7 @@ class Collection:
                         text(
                             f"""
                             create index ix_{ops}_ivfflat_nl{n_lists}_{unique_string}
-                              on vecs."{self.table.name}"
+                              on {self.schema_quoted}."{self.table.name}"
                               using ivfflat (vec {ops}) with (lists={n_lists})
                             """
                         )
@@ -819,7 +850,7 @@ class Collection:
                         text(
                             f"""
                             create index ix_{ops}_hnsw_m{m}_efc{ef_construction}_{unique_string}
-                              on vecs."{self.table.name}"
+                              on {self.schema_quoted}."{self.table.name}"
                               using hnsw (vec {ops}) WITH (m={m}, ef_construction={ef_construction});
                             """
                         )
